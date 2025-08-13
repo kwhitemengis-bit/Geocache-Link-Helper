@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Cache Station Photo Unlock</title>
+
+  <!--
+    Geocache Photo Unlock Page
+    ---------------------------------
+    WHAT THIS DOES
+    - Lets players upload a photo taken at a station.
+    - Tries two automatic checks IN THE BROWSER ONLY (no server):
+        1) Read GPS (EXIF) from the photo to verify they were near the station.
+        2) If the photo has no GPS, attempt to decode the QR directly from the photo pixels.
+    - If either method succeeds, reveal the station's unlisted YouTube link.
+
+    PRIVACY & STORAGE
+    - All processing happens client-side. No network uploads are performed by this page.
+    - Temporary object URLs are created for previews and revoked automatically by the browser when the page is reloaded or closed.
+
+    AUTHOR NOTE
+    - Edit the STATIONS object (coords / radius / video URLs). Already filled with your Stations A–D.
+    - Optionally tweak the allowed radius for how close a photo must be.
+  -->
+
+  <style>
+    /* Basic, lightweight styling with CSS only. Keeps the UI clean and mobile-friendly. */
+    :root { --pad: 14px; }
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Arial, sans-serif; margin: 0; background: #f6f7fb; color: #111; }
+    .wrap { max-width: 760px; margin: 0 auto; padding: 24px; }
+    header { text-align: center; padding: 18px 0 6px; }
+    h1 { margin: .2rem 0; font-size: 1.6rem; }
+    p { margin: .5rem 0 1rem; line-height: 1.4; }
+    .card { background: #fff; border-radius: 14px; padding: var(--pad); box-shadow: 0 6px 18px rgba(0,0,0,.06); margin: 14px 0; }
+    label { display: block; font-weight: 600; margin-bottom: 6px; }
+    select, input[type="file"], button { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid #d8dbe5; background: #fff; }
+    button { cursor: pointer; border: none; background: #111; color: #fff; font-weight: 600; }
+    button[disabled] { background: #ccc; cursor: not-allowed; }
+    .row { display: grid; grid-template-columns: 1fr; gap: 12px; }
+    .result { background: #0f766e; color: #fff; border-radius: 12px; padding: 12px; display: none; }
+    .result a { color: #fff; text-decoration: underline; font-weight: 700; }
+    .err { background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; padding: 12px; border-radius: 12px; display: none; }
+    .hint { color: #475569; font-size: .9rem; }
+    .muted { color: #6b7280; font-size: .9rem; }
+    .grid-2 { display: grid; grid-template-columns: 1fr; gap: 12px; }
+    @media (min-width: 700px){ .grid-2{ grid-template-columns: 1fr 1fr; } }
+    .badge { display: inline-block; background: #eef2ff; color: #3730a3; font-weight: 700; padding: 2px 10px; border-radius: 999px; font-size: .78rem; }
+    .tiny { font-size: .85rem; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .preview { max-width: 100%; display: none; border-radius: 10px; border: 1px solid #e5e7eb; }
+  </style>
+
+  <!-- External libraries: EXIFR (GPS EXIF parser) + jsQR (QR decoder) -->
+  <script src="https://cdn.jsdelivr.net/npm/exifr@7.1.3/dist/lite.umd.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.min.js"></script>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div class="badge">Geocache Helper</div>
+      <h1>Photo Unlock for Station Videos</h1>
+      <p class="muted">If the QR won’t scan, upload a photo you took at the station. We’ll verify your location from the photo’s GPS data or try to read the QR from the photo. On success, you’ll get the station’s video link.</p>
+    </header>
+
+    <section class="card">
+      <div class="row">
+        <div>
+          <label for="station">Choose your station</label>
+          <select id="station">
+            <option value="">— Select —</option>
+            <option value="1">Station A</option>
+            <option value="2">Station B</option>
+            <option value="3">Station C</option>
+            <option value="4">Station D</option>
+          </select>
+        </div>
+        <div>
+          <!-- accept="image/*;capture=camera" nudges mobile browsers to offer the camera. -->
+          <label for="file">Upload your photo (JPEG/PNG from your camera)</label>
+          <input id="file" type="file" accept="image/*;capture=camera" />
+          <div class="hint tiny">Tip: Use a fresh photo. Some apps remove location data; the camera app usually keeps it if location is enabled.</div>
+        </div>
+        <div class="grid-2">
+          <button id="check" disabled>Check Photo</button>
+          <button id="reset" type="button">Reset</button>
+        </div>
+      </div>
+
+      <!-- Hidden canvas used for QR decoding from the uploaded photo. -->
+      <canvas id="qrCanvas" style="display:none"></canvas>
+
+      <!-- Small preview of the chosen photo for user confidence. -->
+      <img id="preview" class="preview" alt="preview" />
+
+      <!-- Dynamic message areas for success & error. -->
+      <div id="error" class="err"></div>
+      <div id="ok" class="result"></div>
+
+      <!-- Optional debug readout (distance, GPS found, etc.). -->
+      <p id="debug" class="tiny mono muted"></p>
+    </section>
+
+    <section class="card">
+      <h3>What counts as proof?</h3>
+      <ul>
+        <li>A photo you took at the station (ideally with location services on).</li>
+        <li>If there’s no GPS in the file, we’ll try to read the QR from the photo itself.</li>
+      </ul>
+      <p class="tiny muted">No data is stored permanently on this page; everything is processed in your browser.</p>
+    </section>
+  </div>
+
+  <script>
+    // ============================================================================
+    // 1) CONFIGURE YOUR STATIONS HERE (already filled with your A–D)
+    // ----------------------------------------------------------------------------
+    // - lat/lon: decimal degrees (WGS84). Positive lat = north, negative lon = west.
+    // - radiusMeters: how close the photo's GPS must be to count as a match.
+    // - video: the unlisted YouTube URL to reveal when verification succeeds.
+    // ============================================================================
+    const STATIONS = {
+      1: { name: 'Station A', lat: 38.542683, lon: -90.303217, radiusMeters: 60, video: 'https://youtu.be/5UXnulANF8g?si=bawnFUUEZfSt9XfZ' },
+      2: { name: 'Station B', lat: 38.542083, lon: -90.302850, radiusMeters: 60, video: 'https://youtu.be/zQ41hqlV0Kk?si=Pm84GZm5F0NPyI-j' },
+      3: { name: 'Station C', lat: 38.541700, lon: -90.303917, radiusMeters: 60, video: 'https://youtu.be/Rm_9mxZV10U?si=_AfyHk7hkQm7Ba5P' },
+      4: { name: 'Station D', lat: 38.541333, lon: -90.302983, radiusMeters: 60, video: 'https://youtu.be/qTYdNEwBbUk?si=xzrT31ayilmGIA56' },
+    };
+
+    // ============================================================================
+    // 2) ELEMENT HOOKS (cache DOM nodes once)
+    // ============================================================================
+    const elStation = document.getElementById('station');
+    const elFile = document.getElementById('file');
+    const elCheck = document.getElementById('check');
+    const elReset = document.getElementById('reset');
+    const elErr = document.getElementById('error');
+    const elOK = document.getElementById('ok');
+    const elPreview = document.getElementById('preview');
+    const elDebug = document.getElementById('debug');
+    const qrCanvas = document.getElementById('qrCanvas');
+
+    // ============================================================================
+    // 3) UI HELPERS
+    // ============================================================================
+    function setErr(msg){
+      elErr.textContent = msg;
+      elErr.style.display = 'block';
+      elOK.style.display = 'none';
+    }
+    function setOK(html){
+      elOK.innerHTML = html;
+      elOK.style.display = 'block';
+      elErr.style.display = 'none';
+    }
+
+    // Enable/disable the Check button only when both fields are set.
+    function enableCheck(){
+      elCheck.disabled = !(elStation.value && elFile.files.length);
+    }
+    elStation.addEventListener('change', enableCheck);
+    elFile.addEventListener('change', () => {
+      enableCheck();
+      const f = elFile.files[0];
+      if (f){
+        const url = URL.createObjectURL(f); // temporary local URL for preview
+        elPreview.src = url;
+        elPreview.style.display = 'block';
+      } else {
+        elPreview.style.display = 'none';
+      }
+    });
+
+    // Reset clears inputs and messages without reloading the page.
+    elReset.addEventListener('click', () => {
+      elStation.value = '';
+      elFile.value = '';
+      elPreview.style.display = 'none';
+      elErr.style.display = 'none';
+      elOK.style.display = 'none';
+      elDebug.textContent = '';
+      elCheck.disabled = true;
+    });
+
+    // ============================================================================
+    // 4) DISTANCE CALCULATION (HAVERSINE)
+    // ----------------------------------------------------------------------------
+    // Converts lat/lon pairs to a great-circle distance on Earth.
+    // Accurate enough for small radii (tens of meters). Returns meters.
+    // ============================================================================
+    function haversine(lat1, lon1, lat2, lon2){
+      const toRad = d => d * Math.PI / 180;
+      const R = 6371000; // Earth radius in meters
+      const dLat = toRad(lat2 - lat1);
+      const dLon = toRad(lon2 - lon1);
+      const a = Math.sin(dLat/2)**2 + Math.cos(toRad(lat1))*Math.cos(toRad(lat2))*Math.sin(dLon/2)**2;
+      return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    }
+
+    // ============================================================================
+    // 5) EXIF GPS READER
+    // ----------------------------------------------------------------------------
+    // Uses exifr.lite to parse GPSLatitude / GPSLongitude (in decimal degrees).
+    // Returns { lat, lon } if present, else null. Some apps strip EXIF.
+    // ============================================================================
+    async function readGPS(file){
+      try{
+        const data = await exifr.parse(file, ['GPSLatitude', 'GPSLongitude']);
+        if (!data) return null;
+        const { GPSLatitude: lat, GPSLongitude: lon } = data;
+        if (typeof lat === 'number' && typeof lon === 'number'){
+          return { lat, lon };
+        }
+        return null;
+      } catch (e) {
+        return null; // On parse errors, fall back to QR decoding
+      }
+    }
+
+    // ============================================================================
+    // 6) QR DECODING FROM AN IMAGE
+    // ----------------------------------------------------------------------------
+    // Strategy: draw the image on a hidden canvas at a few scales, feed pixels to jsQR.
+    // Return the first successful decode string (usually a URL), else null.
+    // ============================================================================
+    async function tryDecodeQRFromImage(file){
+      const img = new Image();
+      const url = URL.createObjectURL(file);
+      img.src = url;
+      await new Promise(res => img.onload = res);
+
+      const canvas = qrCanvas;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      const scales = [1, 0.75, 0.5, 0.35]; // Try a few downscale factors for robustness
+
+      for (const s of scales){
+        // Compute canvas size for this scale; keep a floor so tiny thumbs still have enough pixels
+        canvas.width = Math.max(200, Math.floor(img.naturalWidth * s));
+        canvas.height = Math.max(200, Math.floor(img.naturalHeight * s));
+
+        // Draw the image scaled to the canvas
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+
+        // Pull out pixel buffer and attempt decode
+        const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const code = jsQR(imageData.data, canvas.width, canvas.height);
+        if (code && code.data){
+          return code.data; // Typically a URL
+        }
+      }
+      return null;
+    }
+
+    // ============================================================================
+    // 7) MAIN FLOW: VERIFY ON CLICK
+    // ----------------------------------------------------------------------------
+    // Order of operations when the player clicks "Check Photo":
+    //   A) Validate inputs.
+    //   B) Try EXIF GPS check against the chosen station (strictest and fastest).
+    //   C) If no GPS (or too far), try QR-from-photo decoding.
+    //   D) If decoded URL contains the station's known video URL, reveal that link.
+    //      Otherwise, if a different URL is decoded, offer it anyway (it might be a shortener, redirect, etc.).
+    //   E) If both methods fail, show a friendly error with tips.
+    // ============================================================================
+    elCheck.addEventListener('click', async () => {
+      // Clear messages / debug info for a fresh run
+      elErr.style.display = 'none';
+      elOK.style.display = 'none';
+      elDebug.textContent = '';
+
+      const stationId = elStation.value;
+      const file = elFile.files[0];
+      if (!stationId || !file){
+        setErr('Choose a station and add a photo first.');
+        return;
+      }
+      const station = STATIONS[stationId];
+
+      // --- A) EXIF GPS VERIFICATION ---
+      const gps = await readGPS(file);
+      if (gps){
+        const d = haversine(gps.lat, gps.lon, station.lat, station.lon);
+        // Show a tiny debug readout so players can see why a photo passed/failed.
+        elDebug.textContent = `Photo GPS: ${gps.lat.toFixed(6)}, ${gps.lon.toFixed(6)} | Distance to ${station.name}: ${Math.round(d)} m`;
+        if (d <= station.radiusMeters){
+          setOK(`✅ Verified near <b>${station.name}</b>. Here is your link: <a href="${station.video}" target="_blank" rel="noopener">Open video</a>`);
+          return;
+        }
+      }
+
+      // --- B) FALLBACK: QR DECODING FROM THE PHOTO ---
+      const decoded = await tryDecodeQRFromImage(file);
+      if (decoded){
+        // If the decoded URL matches/contains our stored one for the selected station, reveal it directly.
+        const matchKnown = decoded.includes(station.video);
+        if (matchKnown){
+          setOK(`✅ QR decoded from photo. Here is your link: <a href="${station.video}" target="_blank" rel="noopener">Open video</a>`);
+          return;
+        }
+        // Otherwise, still provide the decoded content since some QR codes may redirect/shorten.
+        setOK(`✅ QR decoded from photo. Open: <a href="${decoded}" target="_blank" rel="noopener">${decoded}</a>`);
+        return;
+      }
+
+      // --- C) BOTH METHODS FAILED ---
+      setErr('Could not verify the photo. Make sure Location Services were enabled when you took it, or take a new photo with the station visible (try to fill the frame).');
+    });
+  </script>
+</body>
+</html>
